@@ -11,6 +11,7 @@
 import raylib
 import std/[tables, os, osproc, streams, strutils, times]
 import workspace, term, renderer, session, daemon, ipc
+when defined(windows): import procscan
 
 const
   SidebarWidth  = 200.0'f32
@@ -73,55 +74,17 @@ proc getGitBranch(cwd: string): string =
 # ── port detection (non-blocking) ─────────────────────────────────────────────
 
 when defined(windows):
-  var winNetstatOut  = ""
-  var winNetstatTime = epochTime()  # defer first run by CacheInterval
-  var winNetstatProc: Process
+  # WinAPI scan (toolhelp + iphlpapi) — no subprocess, so no console-window
+  # flash. Synchronous but fast; refreshed at most every CacheInterval.
+  var winParentOf    = initTable[int, int]()
+  var winListeners: seq[tuple[port, pid: int]] = @[]
+  var winScanTime    = epochTime()  # defer first scan by CacheInterval
 
-  var winParentOf    = initTable[int, int]()  # pid → parent pid
-  var winProcMapTime = epochTime()  # defer first run by CacheInterval
-  var winProcMapProc: Process
-
-  proc pollWinNetstat() =
-    if winNetstatProc != nil and winNetstatProc.peekExitCode() != -1:
-      winNetstatOut  = winNetstatProc.outputStream.readAll()
-      winNetstatProc.close()
-      winNetstatProc = nil
-      winNetstatTime = epochTime()
-    if winNetstatProc == nil and epochTime() - winNetstatTime >= CacheInterval:
-      try:
-        winNetstatProc = startProcess("netstat.exe", args = ["-ano"],
-                                      options = {poUsePath, poStdErrToStdOut, poDaemon})
-      except: discard
-
-  proc pollWinProcMap() =
-    if winProcMapProc != nil and winProcMapProc.peekExitCode() != -1:
-      let csv = winProcMapProc.outputStream.readAll()
-      winProcMapProc.close()
-      winProcMapProc = nil
-      winParentOf.clear()
-      for line in csv.splitLines():
-        let s = line.strip()
-        if s.len == 0 or s.startsWith("Node"): continue
-        let parts = s.split(',')
-        if parts.len < 3: continue
-        let ppid = try: parseInt(parts[1].strip()) except: continue
-        let pid  = try: parseInt(parts[2].strip()) except: continue
-        winParentOf[pid] = ppid
-      winProcMapTime = epochTime()
-    if winProcMapProc == nil and epochTime() - winProcMapTime >= CacheInterval:
-      try:
-        winProcMapProc = startProcess("wmic",
-          args = ["process", "get", "ProcessId,ParentProcessId", "/format:csv"],
-          options = {poUsePath, poStdErrToStdOut, poDaemon})
-      except: discard
-
-  proc isInFamily(pid, rootPid: int): bool =
-    var cur = pid
-    for _ in 0 ..< 20:
-      if cur == rootPid: return true
-      let p = winParentOf.getOrDefault(cur, -1)
-      if p <= 0 or p == cur: return false
-      cur = p
+  proc pollWinScan() =
+    if epochTime() - winScanTime >= CacheInterval:
+      winParentOf  = winParentPidMap()
+      winListeners = winTcpListeners()
+      winScanTime  = epochTime()
 
 else:
   var ssCacheOutput = ""
@@ -152,17 +115,7 @@ proc getPanePorts(pt: DaemonPty): seq[string] =
   when defined(windows):
     let shellPid = pt.shellPid()
     if shellPid == 0: return @[]
-    for line in winNetstatOut.splitLines():
-      if "LISTENING" notin line: continue
-      let parts = line.splitWhitespace()
-      if parts.len < 5: continue
-      let pid = try: parseInt(parts[4]) except: continue
-      if pid != shellPid and not isInFamily(pid, shellPid): continue
-      let colon = parts[1].rfind(':')
-      if colon < 0: continue
-      let port = parts[1][colon + 1 .. ^1]
-      if port.len > 0 and port notin result:
-        result.add(port)
+    portsForRoot(winListeners, winParentOf, shellPid)
   else:
     let sid = sessionId(pt.pid.int)
     if sid <= 0: return @[]
@@ -475,10 +428,9 @@ proc main() =
       ws.close(id)
       dirty = true
 
-    # poll background subprocesses (never blocks)
+    # refresh sidebar data sources (never blocks)
     when defined(windows):
-      pollWinNetstat()
-      pollWinProcMap()
+      pollWinScan()
     else:
       pollSsCache()
 
@@ -649,14 +601,7 @@ proc main() =
   for _, p in gitProcs:
     try: p.terminate() except: discard
     p.close()
-  when defined(windows):
-    if winNetstatProc != nil:
-      try: winNetstatProc.terminate() except: discard
-      winNetstatProc.close()
-    if winProcMapProc != nil:
-      try: winProcMapProc.terminate() except: discard
-      winProcMapProc.close()
-  else:
+  when not defined(windows):
     if ssProc != nil:
       try: ssProc.terminate() except: discard
       ssProc.close()
