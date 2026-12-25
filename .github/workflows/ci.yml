@@ -14,7 +14,7 @@ jobs:
       - name: Install Nim
         uses: jiro4989/setup-nim-action@v2
         with:
-          nim-version: "2.2.10"
+          nim-version: "2.2.16"
 
       - name: Cache nimble packages
         uses: actions/cache@v4
